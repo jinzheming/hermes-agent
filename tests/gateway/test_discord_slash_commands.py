@@ -65,6 +65,47 @@ def adapter():
     return adapter
 
 
+@pytest.mark.asyncio
+async def test_connect_passes_proxy_to_discord_bot(monkeypatch):
+    config = PlatformConfig(enabled=True, token="***")
+    adapter = DiscordAdapter(config)
+
+    fake_tree = FakeTree()
+
+    class FakeBot:
+        def __init__(self, *args, **kwargs):
+            self.tree = fake_tree
+            self.user = SimpleNamespace(id=99999, name="HermesBot")
+            self._events = {}
+            self.kwargs = kwargs
+
+        def event(self, fn):
+            self._events[fn.__name__] = fn
+            return fn
+
+        async def start(self, _token):
+            await self._events["on_ready"]()
+
+        async def close(self):
+            return None
+
+    fake_bot_holder = {}
+
+    def fake_bot_factory(*args, **kwargs):
+        bot = FakeBot(*args, **kwargs)
+        fake_bot_holder["bot"] = bot
+        return bot
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setattr("gateway.platforms.discord.DISCORD_AVAILABLE", True)
+    monkeypatch.setattr("gateway.platforms.discord.commands.Bot", fake_bot_factory)
+
+    connected = await adapter.connect()
+
+    assert connected is True
+    assert fake_bot_holder["bot"].kwargs["proxy"] == "http://127.0.0.1:7890"
+
+
 # ------------------------------------------------------------------
 # /thread slash command registration
 # ------------------------------------------------------------------

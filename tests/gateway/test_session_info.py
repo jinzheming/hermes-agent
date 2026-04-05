@@ -108,3 +108,27 @@ class TestFormatSessionInfo:
             info = runner._format_session_info()
         assert "4K" in info
         assert "config" in info
+
+    def test_custom_provider_per_model_context_length(self, runner, tmp_path):
+        config_yaml = (
+            "model:\n"
+            "  default: cch:gpt-5.4\n"
+            "  provider: custom\n"
+            "  base_url: http://127.0.0.1:14000/v1\n"
+            "custom_providers:\n"
+            "  - name: LiteLLM\n"
+            "    base_url: http://127.0.0.1:14000/v1\n"
+            "    models:\n"
+            "      cch:gpt-5.4:\n"
+            "        context_length: 270000\n"
+        )
+        p1, p2, p3 = _patch_info(
+            tmp_path,
+            config_yaml,
+            "cch:gpt-5.4",
+            {"provider": "custom", "base_url": "http://127.0.0.1:14000/v1", "api_key": "k"},
+        )
+        with p1, p2, p3:
+            info = runner._format_session_info()
+        assert "270K" in info
+        assert "config" in info

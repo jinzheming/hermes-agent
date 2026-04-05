@@ -3746,6 +3746,292 @@ class HermesCLI:
 
         print("  To change model or provider, use: hermes model")
 
+    def _load_model_catalog(self) -> dict[str, Any]:
+        """Load a LiteLLM-backed model catalog when one is configured."""
+        catalog_path = os.getenv("HERMES_MODEL_CATALOG_PATH", "").strip()
+        if not catalog_path:
+            base = (self.base_url or "").rstrip("/")
+            if self.provider == "custom" and base in {
+                "http://127.0.0.1:14000/v1",
+                "http://localhost:14000/v1",
+            }:
+                catalog_path = "/srv/apps/litellm/model_catalog.json"
+        if not catalog_path:
+            return {}
+
+        path = Path(catalog_path).expanduser()
+        try:
+            if path.exists():
+                with open(path, "r", encoding="utf-8") as handle:
+                    data = json.load(handle)
+                if isinstance(data, dict):
+                    return data
+        except Exception as exc:
+            logger.debug("Failed to load model catalog %s: %s", path, exc)
+        return {}
+
+    def _persist_model_runtime_profile(
+        self,
+        *,
+        previous_default_model: str,
+        target_model: str,
+        catalog_entry: dict[str, Any] | None,
+    ) -> None:
+        """Persist per-model runtime metadata under custom_providers.
+
+        Removes the global model.context_length field so context limits stop
+        leaking between models on the same custom endpoint, and applies any
+        explicit model-specific reasoning profile to agent.reasoning_effort.
+        """
+        from hermes_cli.config import load_config, save_config
+
+        cfg = load_config()
+        model_cfg = cfg.get("model")
+        if not isinstance(model_cfg, dict):
+            model_cfg = {}
+            cfg["model"] = model_cfg
+
+        model_cfg["default"] = target_model
+
+        global_ctx = model_cfg.pop("context_length", None)
+
+        providers = cfg.get("custom_providers") or []
+        if not isinstance(providers, list):
+            providers = []
+
+        base = (self.base_url or "").rstrip("/")
+        provider_entry = None
+        for entry in providers:
+            if isinstance(entry, dict) and (entry.get("base_url", "").rstrip("/")) == base:
+                provider_entry = entry
+                break
+
+        if provider_entry is None:
+            provider_entry = {
+                "name": "LiteLLM" if "127.0.0.1:14000" in base or "localhost:14000" in base else base,
+                "base_url": self.base_url,
+                "models": {},
+            }
+            providers.append(provider_entry)
+
+        models_cfg = provider_entry.get("models")
+        if not isinstance(models_cfg, dict):
+            models_cfg = {}
+            provider_entry["models"] = models_cfg
+
+        if global_ctx is not None:
+            try:
+                models_cfg.setdefault(previous_default_model, {})["context_length"] = int(global_ctx)
+            except (TypeError, ValueError):
+                pass
+
+        if catalog_entry and catalog_entry.get("context_length") is not None:
+            try:
+                models_cfg.setdefault(target_model, {})["context_length"] = int(catalog_entry["context_length"])
+            except (TypeError, ValueError):
+                pass
+
+        if catalog_entry and catalog_entry.get("reasoning_effort"):
+            agent_cfg = cfg.get("agent")
+            if not isinstance(agent_cfg, dict):
+                agent_cfg = {}
+                cfg["agent"] = agent_cfg
+            agent_cfg["reasoning_effort"] = str(catalog_entry["reasoning_effort"]).strip()
+
+        cfg["custom_providers"] = providers
+        save_config(cfg)
+
+    def _describe_model_runtime_profile(
+        self,
+        *,
+        config: dict[str, Any] | None,
+        target_model: str,
+        catalog_entry: dict[str, Any] | None,
+    ) -> str | None:
+        """Build a short profile summary for /model switch confirmations."""
+        cfg = config if isinstance(config, dict) else {}
+        context_length = None
+        if catalog_entry and catalog_entry.get("context_length") is not None:
+            try:
+                context_length = int(catalog_entry["context_length"])
+            except (TypeError, ValueError):
+                context_length = None
+        if context_length is None:
+            for entry in cfg.get("custom_providers") or []:
+                if not isinstance(entry, dict):
+                    continue
+                if (entry.get("base_url", "").rstrip("/")) != (self.base_url or "").rstrip("/"):
+                    continue
+                models_cfg = entry.get("models") or {}
+                model_cfg = models_cfg.get(target_model) if isinstance(models_cfg, dict) else None
+                if isinstance(model_cfg, dict) and model_cfg.get("context_length") is not None:
+                    try:
+                        context_length = int(model_cfg["context_length"])
+                    except (TypeError, ValueError):
+                        context_length = None
+                break
+
+        reasoning_effort = ""
+        if catalog_entry and catalog_entry.get("reasoning_effort"):
+            reasoning_effort = str(catalog_entry["reasoning_effort"]).strip()
+        if not reasoning_effort:
+            agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
+            if agent_cfg and agent_cfg.get("reasoning_effort"):
+                reasoning_effort = str(agent_cfg["reasoning_effort"]).strip()
+
+        details: list[str] = []
+        if context_length is not None:
+            details.append(f"context_length={context_length}")
+        if reasoning_effort:
+            details.append(f"reasoning_effort={reasoning_effort}")
+        if not details:
+            return None
+        return "  Applied profile: " + ", ".join(details) + "."
+
+    def _handle_model_command(self, cmd_original: str):
+        """Handle /model [provider:model|--all] for same-provider hot model switching."""
+        from hermes_cli.config import load_config
+        from hermes_cli.models import (
+            _PROVIDER_LABELS,
+            fetch_api_models,
+            validate_requested_model,
+        )
+
+        if not self._ensure_runtime_credentials():
+            return
+
+        parts = cmd_original.split(None, 1)
+        requested = parts[1].strip() if len(parts) > 1 else ""
+        show_all = requested == "--all"
+
+        config = load_config()
+        model_cfg = config.get("model", {})
+        if isinstance(model_cfg, dict):
+            default_model = model_cfg.get("default") or model_cfg.get("model") or self.model
+        else:
+            default_model = model_cfg or self.model
+
+        provider_label = _PROVIDER_LABELS.get(self.provider, self.provider)
+        available_models = fetch_api_models(self.api_key, self.base_url)
+        catalog = self._load_model_catalog()
+        catalog_models = catalog.get("models", []) if isinstance(catalog, dict) else []
+        manual_entries = [entry for entry in catalog_models if entry.get("manual") is True]
+        recommended_entries = [entry for entry in manual_entries if entry.get("recommended") is True]
+        manual_ids = {entry["id"] for entry in manual_entries if entry.get("id")}
+        catalog_index = {
+            entry["id"]: entry
+            for entry in manual_entries
+            if entry.get("id")
+        }
+        alias_entries = {
+            entry["id"]: entry
+            for entry in catalog_models
+            if entry.get("kind") == "integration_alias" and entry.get("id")
+        }
+
+        if not requested or show_all:
+            print()
+            print(f"  Current session model: {self.model}")
+            print(f"  Default model:         {default_model}")
+            print(f"  Provider:              {provider_label}")
+            print(f"  Base URL:              {self.base_url}")
+            print()
+            if show_all:
+                visible_models = [entry["id"] for entry in manual_entries] if manual_entries else [
+                    model_name for model_name in (available_models or []) if ":" in model_name
+                ]
+                heading = "  Available manual models:"
+            else:
+                visible_models = [entry["id"] for entry in recommended_entries] if recommended_entries else [
+                    model_name for model_name in (available_models or []) if ":" in model_name
+                ]
+                heading = "  Recommended models:"
+
+            if visible_models:
+                print(heading)
+                for model_name in visible_models:
+                    marker = " ← current/default" if model_name == self.model == default_model else (
+                        " ← current" if model_name == self.model else (
+                            " ← default" if model_name == default_model else ""
+                        )
+                    )
+                    print(f"    - {model_name}{marker}")
+            else:
+                print("  Available models: could not query /models for this endpoint")
+            if not show_all:
+                print()
+                print("  Use `/model --all` to show all manual model choices.")
+            print()
+            return
+
+        if requested in alias_entries:
+            _cprint(
+                f"  `{requested}` is an integration alias, not for manual switching. "
+                "Use a standard model name like `provider:model`."
+            )
+            return
+
+        if requested.startswith("custom:") or requested.count(":") != 1:
+            _cprint(
+                "  Invalid model format. Use standard names like "
+                "`provider:model` such as `kimi:kimi-for-coding` or `cch:gpt-5.4`."
+            )
+            return
+
+        if manual_ids and requested not in manual_ids:
+            _cprint(f"  `{requested}` is not a manual model choice in the current catalog.")
+            _cprint("  Use `/model --all` to inspect all allowed manual model names.")
+            return
+
+        if available_models is not None and requested not in set(available_models):
+            _cprint(f"  Model `{requested}` is not available on the current endpoint.")
+            _cprint("  Available models:")
+            candidates = [entry["id"] for entry in manual_entries] if manual_entries else available_models
+            for model_name in candidates:
+                _cprint(f"    - {model_name}")
+            return
+
+        validation = validate_requested_model(
+            requested,
+            self.provider,
+            api_key=self.api_key,
+            base_url=self.base_url,
+        )
+        if not validation.get("accepted"):
+            _cprint(f"  {validation.get('message', 'Invalid model.')}")
+            return
+
+        if not save_config_value("model.default", requested):
+            _cprint("  Failed to persist the new default model to config.yaml.")
+            return
+
+        catalog_entry = catalog_index.get(requested)
+        self._persist_model_runtime_profile(
+            previous_default_model=default_model,
+            target_model=requested,
+            catalog_entry=catalog_entry,
+        )
+        refreshed_config = load_config()
+        profile_summary = self._describe_model_runtime_profile(
+            config=refreshed_config,
+            target_model=requested,
+            catalog_entry=catalog_entry,
+        )
+
+        self.model = requested
+        self._model_is_default = False
+        self.agent = None
+        self._active_agent_route_signature = None
+        self._invalidate(min_interval=0.0)
+
+        _cprint(f"  Session model switched to `{requested}`.")
+        _cprint(f"  Default model updated to `{requested}` in `{display_hermes_home()}/config.yaml`.")
+        if profile_summary:
+            _cprint(profile_summary)
+        _cprint("  Gateway and future sessions will use the new default model on their next turn.")
+        if validation.get("message"):
+            _cprint(f"  {validation['message']}")
+
     def _handle_prompt_command(self, cmd: str):
         """Handle the /prompt command to view or set system prompt."""
         parts = cmd.split(maxsplit=1)
@@ -4198,6 +4484,8 @@ class HermesCLI:
             self.show_toolsets()
         elif canonical == "config":
             self.show_config()
+        elif canonical == "model":
+            self._handle_model_command(cmd_original)
         elif canonical == "clear":
             self.new_session(silent=True)
             # Clear terminal screen.  Inside the TUI, Rich's console.clear()

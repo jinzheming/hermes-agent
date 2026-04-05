@@ -455,6 +455,15 @@ class DiscordAdapter(BasePlatformAdapter):
         self._SEEN_TTL = 300   # 5 minutes
         self._SEEN_MAX = 2000  # prune threshold
 
+    @staticmethod
+    def _resolve_discord_proxy() -> Optional[str]:
+        """Return the proxy URL Discord traffic should use, if any."""
+        for key in ("DISCORD_PROXY", "HTTPS_PROXY", "HTTP_PROXY"):
+            value = os.getenv(key, "").strip()
+            if value:
+                return value
+        return None
+
     async def connect(self) -> bool:
         """Connect to Discord and start receiving events."""
         if not DISCORD_AVAILABLE:
@@ -511,9 +520,11 @@ class DiscordAdapter(BasePlatformAdapter):
             intents.voice_states = True
 
             # Create bot
+            proxy = self._resolve_discord_proxy()
             self._client = commands.Bot(
                 command_prefix="!",  # Not really used, we handle raw messages
                 intents=intents,
+                proxy=proxy,
             )
 
             # Parse allowed user entries (may contain usernames or IDs)

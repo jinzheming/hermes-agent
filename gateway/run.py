@@ -1970,6 +1970,9 @@ class GatewayRunner:
 
         if canonical == "provider":
             return await self._handle_provider_command(event)
+
+        if canonical == "model":
+            return await self._handle_model_command(event)
         
         if canonical == "personality":
             return await self._handle_personality_command(event)
@@ -3015,6 +3018,28 @@ class GatewayRunner:
                             pass
                     provider = model_cfg.get("provider") or None
                     base_url = model_cfg.get("base_url") or None
+
+                    if config_context_length is None and base_url:
+                        custom_providers = data.get("custom_providers")
+                        if isinstance(custom_providers, list):
+                            for cp in custom_providers:
+                                if not isinstance(cp, dict):
+                                    continue
+                                cp_url = (cp.get("base_url") or "").rstrip("/")
+                                if not cp_url or cp_url != str(base_url).rstrip("/"):
+                                    continue
+                                cp_models = cp.get("models", {})
+                                if not isinstance(cp_models, dict):
+                                    break
+                                cp_model_cfg = cp_models.get(model, {})
+                                if isinstance(cp_model_cfg, dict):
+                                    cp_ctx = cp_model_cfg.get("context_length")
+                                    if cp_ctx is not None:
+                                        try:
+                                            config_context_length = int(cp_ctx)
+                                        except (TypeError, ValueError):
+                                            pass
+                                break
         except Exception:
             pass
 
@@ -3522,6 +3547,259 @@ class GatewayRunner:
         lines.append("")
         lines.append("Switch: `/model provider:model-name`")
         lines.append("Setup: `hermes setup`")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _load_model_catalog() -> dict:
+        """Load the shared LiteLLM model catalog for /model UX."""
+        catalog_path = os.getenv("HERMES_MODEL_CATALOG_PATH", "").strip()
+        if not catalog_path:
+            try:
+                cfg = _load_gateway_config()
+                model_cfg = cfg.get("model", {})
+                if isinstance(model_cfg, dict):
+                    base = str(model_cfg.get("base_url", "") or "").rstrip("/")
+                    provider = str(model_cfg.get("provider", "") or "").strip().lower()
+                    if provider == "custom" and base in {
+                        "http://127.0.0.1:14000/v1",
+                        "http://localhost:14000/v1",
+                    }:
+                        catalog_path = "/srv/apps/litellm/model_catalog.json"
+            except Exception:
+                catalog_path = ""
+
+        if not catalog_path:
+            return {}
+
+        try:
+            path = Path(catalog_path).expanduser()
+            if path.exists():
+                with open(path, encoding="utf-8") as handle:
+                    data = json.load(handle)
+                if isinstance(data, dict):
+                    return data
+        except Exception as exc:
+            logger.debug("Failed to load model catalog %s: %s", catalog_path, exc)
+        return {}
+
+    @staticmethod
+    def _describe_gateway_model_profile(
+        *,
+        user_config: dict | None,
+        base_url: str,
+        target_model: str,
+        catalog_entry: dict | None,
+    ) -> str | None:
+        """Build a short profile summary for gateway /model confirmations."""
+        cfg = user_config if isinstance(user_config, dict) else {}
+        context_length = None
+        if catalog_entry and catalog_entry.get("context_length") is not None:
+            try:
+                context_length = int(catalog_entry["context_length"])
+            except (TypeError, ValueError):
+                context_length = None
+        if context_length is None:
+            for entry in cfg.get("custom_providers") or []:
+                if not isinstance(entry, dict):
+                    continue
+                if (entry.get("base_url", "").rstrip("/")) != (base_url or "").rstrip("/"):
+                    continue
+                models_cfg = entry.get("models") or {}
+                model_cfg = models_cfg.get(target_model) if isinstance(models_cfg, dict) else None
+                if isinstance(model_cfg, dict) and model_cfg.get("context_length") is not None:
+                    try:
+                        context_length = int(model_cfg["context_length"])
+                    except (TypeError, ValueError):
+                        context_length = None
+                break
+
+        reasoning_effort = ""
+        if catalog_entry and catalog_entry.get("reasoning_effort"):
+            reasoning_effort = str(catalog_entry["reasoning_effort"]).strip()
+        if not reasoning_effort:
+            agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
+            if agent_cfg and agent_cfg.get("reasoning_effort"):
+                reasoning_effort = str(agent_cfg["reasoning_effort"]).strip()
+
+        details: list[str] = []
+        if context_length is not None:
+            details.append(f"context_length={context_length}")
+        if reasoning_effort:
+            details.append(f"reasoning_effort={reasoning_effort}")
+        if not details:
+            return None
+        return "Applied profile: " + ", ".join(details) + "."
+
+    @staticmethod
+    def _persist_gateway_model_profile(
+        *,
+        target_model: str,
+        catalog_entry: dict | None,
+    ) -> None:
+        """Persist gateway model.default + per-model runtime metadata."""
+        import yaml
+
+        config_path = _hermes_home / "config.yaml"
+        user_config = {}
+        if config_path.exists():
+            with open(config_path, encoding="utf-8") as f:
+                user_config = yaml.safe_load(f) or {}
+
+        model_cfg = user_config.get("model")
+        if not isinstance(model_cfg, dict):
+            model_cfg = {}
+            user_config["model"] = model_cfg
+        model_cfg["default"] = target_model
+        base_url = (model_cfg.get("base_url") or "").rstrip("/")
+        model_cfg.pop("context_length", None)
+
+        providers = user_config.get("custom_providers") or []
+        if not isinstance(providers, list):
+            providers = []
+
+        provider_entry = None
+        for entry in providers:
+            if isinstance(entry, dict) and (entry.get("base_url", "").rstrip("/")) == base_url:
+                provider_entry = entry
+                break
+
+        if provider_entry is None and base_url:
+            provider_entry = {
+                "name": "LiteLLM" if "127.0.0.1:14000" in base_url or "localhost:14000" in base_url else base_url,
+                "base_url": base_url,
+                "models": {},
+            }
+            providers.append(provider_entry)
+
+        if provider_entry is not None:
+            models_cfg = provider_entry.get("models")
+            if not isinstance(models_cfg, dict):
+                models_cfg = {}
+                provider_entry["models"] = models_cfg
+            if catalog_entry and catalog_entry.get("context_length") is not None:
+                try:
+                    models_cfg.setdefault(target_model, {})["context_length"] = int(catalog_entry["context_length"])
+                except (TypeError, ValueError):
+                    pass
+
+        if catalog_entry and catalog_entry.get("reasoning_effort"):
+            agent_cfg = user_config.get("agent")
+            if not isinstance(agent_cfg, dict):
+                agent_cfg = {}
+                user_config["agent"] = agent_cfg
+            agent_cfg["reasoning_effort"] = str(catalog_entry["reasoning_effort"]).strip()
+
+        user_config["custom_providers"] = providers
+        atomic_yaml_write(config_path, user_config)
+
+    async def _handle_model_command(self, event: MessageEvent) -> str:
+        """Handle /model [provider:model|--all] for gateway platforms."""
+        from hermes_cli.models import fetch_api_models
+
+        args = event.get_command_args().strip()
+        show_all = args == "--all"
+        catalog = self._load_model_catalog()
+        catalog_models = catalog.get("models", []) if isinstance(catalog, dict) else []
+        manual_entries = [entry for entry in catalog_models if entry.get("manual") is True]
+        recommended_entries = [entry for entry in manual_entries if entry.get("recommended") is True]
+        manual_ids = {entry["id"] for entry in manual_entries if entry.get("id")}
+        catalog_index = {entry["id"]: entry for entry in manual_entries if entry.get("id")}
+        alias_entries = {
+            entry["id"]: entry
+            for entry in catalog_models
+            if entry.get("kind") == "integration_alias" and entry.get("id")
+        }
+
+        user_config = _load_gateway_config()
+        model_cfg = user_config.get("model", {})
+        if isinstance(model_cfg, dict):
+            current_model = model_cfg.get("default") or model_cfg.get("model") or ""
+            provider = model_cfg.get("provider") or "custom"
+            base_url = model_cfg.get("base_url") or ""
+        else:
+            current_model = str(model_cfg or "")
+            provider = "custom"
+            base_url = ""
+
+        available_models = None
+        try:
+            runtime_kwargs = _resolve_runtime_agent_kwargs()
+            available_models = fetch_api_models(
+                runtime_kwargs.get("api_key"),
+                runtime_kwargs.get("base_url"),
+            )
+        except Exception:
+            pass
+
+        if not args or show_all:
+            visible = [entry["id"] for entry in (manual_entries if show_all else recommended_entries)]
+            if not visible and available_models:
+                visible = [m for m in available_models if ":" in m]
+            heading = "Available manual models" if show_all else "Recommended models"
+            lines = [
+                "🤖 **Model Settings**",
+                "",
+                f"**Current session/default:** `{current_model}`",
+                f"**Provider:** `{provider}`",
+                f"**Base URL:** `{base_url}`",
+                "",
+                f"**{heading}:**",
+            ]
+            lines.extend(f"- `{model}`" for model in visible)
+            if not show_all:
+                lines.extend(["", "Use `/model --all` to show all manual model choices."])
+            return "\n".join(lines)
+
+        requested = args
+        if requested in alias_entries:
+            return (
+                f"`{requested}` is an integration alias, not for manual switching.\n\n"
+                "Use a standard model name like `provider:model`."
+            )
+
+        if requested.startswith("custom:") or requested.count(":") != 1:
+            return (
+                "Invalid model format.\n\n"
+                "Use `provider:model`, for example `kimi:kimi-for-coding` or `cch:gpt-5.4`."
+            )
+
+        if manual_ids and requested not in manual_ids:
+            return (
+                f"`{requested}` is not a manual model choice in the current catalog.\n\n"
+                "Use `/model --all` to inspect all allowed manual model names."
+            )
+
+        if available_models is not None and requested not in set(available_models):
+            candidates = [entry["id"] for entry in manual_entries] if manual_entries else available_models
+            lines = [
+                f"Model `{requested}` is not available on the current endpoint.",
+                "",
+                "Available models:",
+            ]
+            lines.extend(f"- `{model}`" for model in candidates)
+            return "\n".join(lines)
+
+        catalog_entry = catalog_index.get(requested)
+        self._persist_gateway_model_profile(
+            target_model=requested,
+            catalog_entry=catalog_entry,
+        )
+        self._effective_model = None
+        self._reasoning_config = self._load_reasoning_config()
+        refreshed_config = _load_gateway_config()
+        profile_summary = self._describe_gateway_model_profile(
+            user_config=refreshed_config,
+            base_url=base_url,
+            target_model=requested,
+            catalog_entry=catalog_entry,
+        )
+        lines = [
+            f"🤖 Session/default model switched to `{requested}`.",
+            "Saved to `~/.hermes/config.yaml`.",
+        ]
+        if profile_summary:
+            lines.append(profile_summary)
+        lines.append("_Takes effect on the next message._")
         return "\n".join(lines)
     
     async def _handle_personality_command(self, event: MessageEvent) -> str:
