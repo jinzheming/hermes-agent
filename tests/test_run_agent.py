@@ -82,6 +82,21 @@ def agent_with_memory_tool():
         return a
 
 
+def test_aiagent_exposes_activity_summary(agent):
+    """Gateway timeout diagnostics need a public activity snapshot."""
+    assert hasattr(agent, "get_activity_summary")
+
+    summary = agent.get_activity_summary()
+
+    assert summary["last_activity_desc"]
+    assert "seconds_since_activity" in summary
+    assert "current_tool" in summary
+    assert "api_call_count" in summary
+    assert "max_iterations" in summary
+    assert "budget_used" in summary
+    assert "budget_max" in summary
+
+
 def test_aiagent_reuses_existing_errors_log_handler():
     """Repeated AIAgent init should not accumulate duplicate errors.log handlers."""
     root_logger = logging.getLogger()
