@@ -1785,29 +1785,17 @@ class GatewayRunner:
         # simultaneous updates. Do NOT interrupt for photo-only follow-ups here;
         # let the adapter-level batching/queueing logic absorb them.
 
-<<<<<<< HEAD
-        # Staleness eviction: if an entry has been in _running_agents for
-        # longer than the agent timeout, it's a leaked lock from a hung or
-        # crashed handler.  Evict it so the session isn't permanently stuck.
-        _raw_stale_timeout = float(os.getenv("HERMES_AGENT_TIMEOUT", 600))
-        _STALE_TTL = (_raw_stale_timeout + 60) if _raw_stale_timeout > 0 else float("inf")
-        _stale_ts = self._running_agents_ts.get(_quick_key, 0)
-        if _quick_key in self._running_agents and _stale_ts and (time.time() - _stale_ts) > _STALE_TTL:
-            logger.warning(
-                "Evicting stale _running_agents entry for %s (age: %.0fs)",
-                _quick_key[:30], time.time() - _stale_ts,
-=======
         # Staleness eviction: detect leaked locks from hung/crashed handlers.
         # With inactivity-based timeout, active tasks can run for hours, so
-        # wall-clock age alone isn't sufficient.  Evict only when the agent
-        # has been *idle* beyond the inactivity threshold (or when the agent
-        # object has no activity tracker and wall-clock age is extreme).
+        # wall-clock age alone isn't sufficient. Evict only when the agent
+        # has been idle beyond the inactivity threshold, or the wall-clock
+        # age is extreme and suggests a leaked entry.
         _raw_stale_timeout = float(os.getenv("HERMES_AGENT_TIMEOUT", 1800))
         _stale_ts = self._running_agents_ts.get(_quick_key, 0)
         if _quick_key in self._running_agents and _stale_ts:
             _stale_age = time.time() - _stale_ts
             _stale_agent = self._running_agents.get(_quick_key)
-            _stale_idle = float("inf")  # assume idle if we can't check
+            _stale_idle = float("inf")
             _stale_detail = ""
             if _stale_agent and hasattr(_stale_agent, "get_activity_summary"):
                 try:
@@ -1820,14 +1808,10 @@ class GatewayRunner:
                     )
                 except Exception:
                     pass
-            # Evict if: agent is idle beyond timeout, OR wall-clock age is
-            # extreme (10x timeout or 2h, whichever is larger — catches
-            # cases where the agent object was garbage-collected).
             _wall_ttl = max(_raw_stale_timeout * 10, 7200) if _raw_stale_timeout > 0 else float("inf")
             _should_evict = (
                 (_raw_stale_timeout > 0 and _stale_idle >= _raw_stale_timeout)
                 or _stale_age > _wall_ttl
->>>>>>> fix(gateway): replace wall-clock agent timeout with inactivity-based timeout (#5389)
             )
             if _should_evict:
                 logger.warning(
@@ -6971,59 +6955,27 @@ class GatewayRunner:
         _notify_task = asyncio.create_task(_notify_long_running())
 
         try:
-<<<<<<< HEAD
-            # Run in thread pool to not block.  Cap total execution time
-            # so a hung API call or runaway tool doesn't permanently lock
-            # the session.  Default 10 minutes; override with env var.
-            # Set to 0 for no limit (infinite).
-            _agent_timeout_raw = float(os.getenv("HERMES_AGENT_TIMEOUT", 600))
-            _agent_timeout = _agent_timeout_raw if _agent_timeout_raw > 0 else None
-            loop = asyncio.get_event_loop()
-            try:
-                response = await asyncio.wait_for(
-                    loop.run_in_executor(None, run_sync),
-                    timeout=_agent_timeout,
-                )
-            except asyncio.TimeoutError:
-                logger.error(
-                    "Agent execution timed out after %.0fs for session %s",
-                    _agent_timeout, session_key,
-=======
-            # Run in thread pool to not block.  Use an *inactivity*-based
-            # timeout instead of a wall-clock limit: the agent can run for
-            # hours if it's actively calling tools / receiving stream tokens,
-            # but a hung API call or stuck tool with no activity for the
-            # configured duration is caught and killed.  (#4815)
-            #
-            # Config: agent.gateway_timeout in config.yaml, or
-            # HERMES_AGENT_TIMEOUT env var (env var takes precedence).
-            # Default 1800s (30 min inactivity).  0 = unlimited.
+            # Run in thread pool to not block. Use an inactivity-based timeout
+            # instead of a wall-clock limit: long-running active jobs may keep
+            # running, while a stuck tool/API call with no activity is timed out.
             _agent_timeout_raw = float(os.getenv("HERMES_AGENT_TIMEOUT", 1800))
             _agent_timeout = _agent_timeout_raw if _agent_timeout_raw > 0 else None
             loop = asyncio.get_event_loop()
-            _executor_task = asyncio.ensure_future(
-                loop.run_in_executor(None, run_sync)
-            )
+            _executor_task = asyncio.ensure_future(loop.run_in_executor(None, run_sync))
 
             _inactivity_timeout = False
             _POLL_INTERVAL = 5.0
 
             if _agent_timeout is None:
-                # Unlimited — just await the result.
                 response = await _executor_task
             else:
-                # Poll loop: check the agent's built-in activity tracker
-                # (updated by _touch_activity() on every tool call, API
-                # call, and stream delta) every few seconds.
                 response = None
                 while True:
-                    done, _ = await asyncio.wait(
-                        {_executor_task}, timeout=_POLL_INTERVAL
-                    )
+                    done, _ = await asyncio.wait({_executor_task}, timeout=_POLL_INTERVAL)
                     if done:
                         response = _executor_task.result()
                         break
-                    # Agent still running — check inactivity.
+
                     _agent_ref = agent_holder[0]
                     _idle_secs = 0.0
                     if _agent_ref and hasattr(_agent_ref, "get_activity_summary"):
@@ -7037,7 +6989,6 @@ class GatewayRunner:
                         break
 
             if _inactivity_timeout:
-                # Build a diagnostic summary from the agent's activity tracker.
                 _timed_out_agent = agent_holder[0]
                 _activity = {}
                 if _timed_out_agent and hasattr(_timed_out_agent, "get_activity_summary"):
@@ -7058,52 +7009,33 @@ class GatewayRunner:
                     _secs_ago, _agent_timeout, session_key,
                     _last_desc, _iter_n, _iter_max,
                     _cur_tool or "none",
->>>>>>> fix(gateway): replace wall-clock agent timeout with inactivity-based timeout (#5389)
                 )
                 # Interrupt the agent if it's still running so the thread
                 # pool worker is freed.
                 _timed_out_agent = agent_holder[0]
                 if _timed_out_agent and hasattr(_timed_out_agent, "interrupt"):
-<<<<<<< HEAD
-                    _timed_out_agent.interrupt("Execution timed out")
-                _timeout_mins = int(_agent_timeout // 60)
-=======
                     _timed_out_agent.interrupt("Execution timed out (inactivity)")
 
                 _timeout_mins = int(_agent_timeout // 60) or 1
-
-                # Construct a user-facing message with diagnostic context.
                 _diag_lines = [
-                    f"⏱️ Agent inactive for {_timeout_mins} min — no tool calls "
-                    f"or API responses."
+                    f"⏱️ Agent inactive for {_timeout_mins} min — no tool calls or API responses."
                 ]
                 if _cur_tool:
                     _diag_lines.append(
-                        f"The agent appears stuck on tool `{_cur_tool}` "
-                        f"({_secs_ago:.0f}s since last activity, "
-                        f"iteration {_iter_n}/{_iter_max})."
+                        f"The agent appears stuck on tool `{_cur_tool}` ({_secs_ago:.0f}s since last activity, iteration {_iter_n}/{_iter_max})."
                     )
                 else:
                     _diag_lines.append(
-                        f"Last activity: {_last_desc} ({_secs_ago:.0f}s ago, "
-                        f"iteration {_iter_n}/{_iter_max}). "
-                        "The agent may have been waiting on an API response."
+                        f"Last activity: {_last_desc} ({_secs_ago:.0f}s ago, iteration {_iter_n}/{_iter_max}). The agent may have been waiting on an API response."
                     )
                 _diag_lines.append(
-                    "To increase the limit, set agent.gateway_timeout in config.yaml "
-                    "(value in seconds, 0 = no limit) and restart the gateway.\n"
-                    "Try again, or use /reset to start fresh."
+                    "To increase the limit, set agent.gateway_timeout in config.yaml (value in seconds, 0 = no limit) and restart the gateway.
+Try again, or use /reset to start fresh."
                 )
 
->>>>>>> fix(gateway): replace wall-clock agent timeout with inactivity-based timeout (#5389)
                 response = {
-                    "final_response": (
-                        f"⏱️ Request timed out after {_timeout_mins} minutes. "
-                        "The agent may have been stuck on a tool or API call.\n"
-                        "To increase the limit, set HERMES_AGENT_TIMEOUT in your .env "
-                        "(value in seconds, 0 = no limit) and restart the gateway.\n"
-                        "Try again, or use /reset to start fresh."
-                    ),
+                    "final_response": "
+".join(_diag_lines),
                     "messages": result_holder[0].get("messages", []) if result_holder[0] else [],
                     "api_calls": 0,
                     "tools": tools_holder[0] or [],
