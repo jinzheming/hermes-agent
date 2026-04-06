@@ -7051,13 +7051,11 @@ class GatewayRunner:
                         f"Last activity: {_last_desc} ({_secs_ago:.0f}s ago, iteration {_iter_n}/{_iter_max}). The agent may have been waiting on an API response."
                     )
                 _diag_lines.append(
-                    "To increase the limit, set agent.gateway_timeout in config.yaml (value in seconds, 0 = no limit) and restart the gateway.
-Try again, or use /reset to start fresh."
+                    "To increase the limit, set agent.gateway_timeout in config.yaml (value in seconds, 0 = no limit) and restart the gateway.\nTry again, or use /reset to start fresh."
                 )
 
                 response = {
-                    "final_response": "
-".join(_diag_lines),
+                    "final_response": "\n".join(_diag_lines),
                     "messages": result_holder[0].get("messages", []) if result_holder[0] else [],
                     "api_calls": 0,
                     "tools": tools_holder[0] or [],
