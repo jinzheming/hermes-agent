@@ -2383,7 +2383,14 @@ if DISCORD_AVAILABLE:
         ):
             await self._resolve(interaction, "once", discord.Color.green(), "Approved once")
 
-        @discord.ui.button(label="Allow Session", style=discord.ButtonStyle.grey)
+        @discord.ui.button(
+            label="Allow Session",
+            style=getattr(
+                discord.ButtonStyle,
+                "grey",
+                getattr(discord.ButtonStyle, "gray", getattr(discord.ButtonStyle, "secondary", discord.ButtonStyle.primary)),
+            ),
+        )
         async def allow_session(
             self, interaction: discord.Interaction, button: discord.ui.Button
         ):
